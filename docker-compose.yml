@@ -1,0 +1,96 @@
+# SQLSage stack: API + PostgreSQL (seeded with Chinook) + Ollama.
+#
+#   docker compose up -d --build
+#   curl -s localhost:8000/query -H 'content-type: application/json' \
+#        -d '{"question": "Which 5 artists have the most tracks?"}'
+#
+# First start downloads the LLM (~4.7 GB for qwen2.5-coder:7b) and Chinook.
+# Pick another model with:  SQLSAGE_LLM_MODEL=qwen2.5-coder:3b docker compose up -d
+
+name: sqlsage
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sqlsage
+      POSTGRES_PASSWORD: sqlsage
+      POSTGRES_DB: chinook
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-readonly-role.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sqlsage -d chinook"]
+      interval: 5s
+      retries: 20
+
+  # One-shot: load Chinook into Postgres (snake_case names). No-op once loaded.
+  seed:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        python examples/setup_chinook.py -o /tmp/chinook.db &&
+        python examples/sqlite_to_postgres.py /tmp/chinook.db
+        postgresql://sqlsage:sqlsage@postgres:5432/chinook --snake-case --if-empty
+    restart: "no"
+
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      retries: 30
+    # Uncomment to use an NVIDIA GPU (needs the NVIDIA container toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # One-shot: make sure the model is present (fast no-op when it already is).
+  ollama-pull:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${SQLSAGE_LLM_MODEL:-qwen2.5-coder:7b}"]
+    restart: "no"
+
+  app:
+    build: .
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      # Read-only role created by docker/postgres-init.sql
+      SQLSAGE_DATABASE_URL: postgresql://sqlsage_ro:sqlsage_ro@postgres:5432/chinook
+      SQLSAGE_LLM_BASE_URL: http://ollama:11434
+      SQLSAGE_LLM_MODEL: ${SQLSAGE_LLM_MODEL:-qwen2.5-coder:7b}
+      # Only the configured database may be queried through the API.
+      SQLSAGE_SERVER_ALLOW_REQUEST_DB_URL: "false"
+    volumes:
+      - sqlsage-data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  ollama:
+  sqlsage-data:

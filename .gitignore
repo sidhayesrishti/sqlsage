@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# SQLSage runtime artefacts
+.sqlsage/
+eval_results/
+examples/*.db
+examples/*.sqlite
+
+# Datasets are user-provided (see README)
+data/spider/
+data/bird/

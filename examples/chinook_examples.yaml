@@ -1,0 +1,107 @@
+# Database-specific few-shot bank for the Chinook sample database (SQLite).
+# Use it with:  generation.examples_path: examples/chinook_examples.yaml
+# Every query here is executed against Chinook by the test suite.
+- question: How many tracks are there in each genre?
+  db_id: chinook
+  sql: |-
+    SELECT g.Name, COUNT(*) AS track_count
+    FROM Track AS t
+    JOIN Genre AS g ON g.GenreId = t.GenreId
+    GROUP BY g.GenreId, g.Name
+    ORDER BY track_count DESC
+- question: Which artist has released the most albums?
+  db_id: chinook
+  sql: |-
+    SELECT ar.Name, COUNT(*) AS album_count
+    FROM Album AS al
+    JOIN Artist AS ar ON ar.ArtistId = al.ArtistId
+    GROUP BY ar.ArtistId, ar.Name
+    ORDER BY album_count DESC
+    LIMIT 1
+- question: What are the total sales per billing country?
+  db_id: chinook
+  sql: |-
+    SELECT BillingCountry, SUM(Total) AS total_sales
+    FROM Invoice
+    GROUP BY BillingCountry
+    ORDER BY total_sales DESC
+- question: List the customers from Brazil.
+  db_id: chinook
+  sql: SELECT FirstName, LastName FROM Customer WHERE Country = 'Brazil'
+- question: Which employee supports the most customers?
+  db_id: chinook
+  sql: |-
+    SELECT e.FirstName, e.LastName, COUNT(*) AS customer_count
+    FROM Employee AS e
+    JOIN Customer AS c ON c.SupportRepId = e.EmployeeId
+    GROUP BY e.EmployeeId, e.FirstName, e.LastName
+    ORDER BY customer_count DESC
+    LIMIT 1
+- question: What are the 5 longest tracks, in minutes?
+  db_id: chinook
+  sql: |-
+    SELECT Name, Milliseconds / 60000.0 AS minutes
+    FROM Track
+    ORDER BY Milliseconds DESC
+    LIMIT 5
+- question: How much revenue did each year bring in?
+  db_id: chinook
+  sql: |-
+    SELECT strftime('%Y', InvoiceDate) AS year, SUM(Total) AS revenue
+    FROM Invoice
+    GROUP BY year
+    ORDER BY year
+- question: Which customers bought Rock tracks?
+  db_id: chinook
+  sql: |-
+    SELECT DISTINCT c.FirstName, c.LastName
+    FROM Customer AS c
+    JOIN Invoice AS i ON i.CustomerId = c.CustomerId
+    JOIN InvoiceLine AS il ON il.InvoiceId = i.InvoiceId
+    JOIN Track AS t ON t.TrackId = il.TrackId
+    JOIN Genre AS g ON g.GenreId = t.GenreId
+    WHERE g.Name = 'Rock'
+- question: Which tracks have never been purchased?
+  db_id: chinook
+  sql: |-
+    SELECT t.Name
+    FROM Track AS t
+    WHERE NOT EXISTS (SELECT 1 FROM InvoiceLine AS il WHERE il.TrackId = t.TrackId)
+- question: Who does each employee report to?
+  db_id: chinook
+  sql: |-
+    SELECT e.FirstName, e.LastName, m.FirstName AS manager_first_name,
+           m.LastName AS manager_last_name
+    FROM Employee AS e
+    LEFT JOIN Employee AS m ON m.EmployeeId = e.ReportsTo
+- question: How many tracks are on each playlist?
+  db_id: chinook
+  sql: |-
+    SELECT p.Name, COUNT(pt.TrackId) AS track_count
+    FROM Playlist AS p
+    LEFT JOIN PlaylistTrack AS pt ON pt.PlaylistId = p.PlaylistId
+    GROUP BY p.PlaylistId, p.Name
+- question: What is the average invoice total per customer country?
+  db_id: chinook
+  sql: |-
+    SELECT c.Country, AVG(i.Total) AS avg_total
+    FROM Invoice AS i
+    JOIN Customer AS c ON c.CustomerId = i.CustomerId
+    GROUP BY c.Country
+    ORDER BY avg_total DESC
+- question: Which media type is used by the most tracks?
+  db_id: chinook
+  sql: |-
+    SELECT m.Name, COUNT(*) AS track_count
+    FROM Track AS t
+    JOIN MediaType AS m ON m.MediaTypeId = t.MediaTypeId
+    GROUP BY m.MediaTypeId, m.Name
+    ORDER BY track_count DESC
+    LIMIT 1
+- question: List the albums by AC/DC.
+  db_id: chinook
+  sql: |-
+    SELECT al.Title
+    FROM Album AS al
+    JOIN Artist AS ar ON ar.ArtistId = al.ArtistId
+    WHERE ar.Name = 'AC/DC'

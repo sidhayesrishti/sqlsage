@@ -1,0 +1,82 @@
+# SQLSage configuration. Every key is optional; shown values are the defaults.
+# Any key can be overridden with an environment variable SQLSAGE_<SECTION>_<KEY>,
+# e.g. SQLSAGE_LLM_MODEL=llama3.1:8b or SQLSAGE_EXECUTION_ROW_LIMIT=200.
+# Lists use YAML syntax in env vars: SQLSAGE_INDEX_PII_PATTERNS='[email, ssn]'.
+
+database:
+  url: null                      # default DB for commands that omit one
+
+llm:
+  provider: ollama               # ollama | openai_compatible
+  model: qwen2.5-coder:7b        # any code-capable model pulled into Ollama
+  base_url: http://localhost:11434
+  api_key: null                  # only for openai_compatible servers that need one
+  temperature: 0.0
+  max_tokens: 1024
+  num_ctx: 8192                  # Ollama context window
+  timeout_s: 120
+
+embedding:
+  provider: sentence_transformers
+  model: BAAI/bge-small-en-v1.5
+  device: cpu
+  batch_size: 64
+
+index:
+  dir: .sqlsage                  # per-database index artefacts live under here
+  samples_per_column: 5
+  max_sample_cardinality: 200    # skip sampling columns with more distinct values
+  describe_with_llm: false       # LLM-written table/column descriptions (cached)
+  max_value_length: 60
+  # pii_patterns: [...]          # regexes over column names never sampled (see docs)
+
+retrieval:
+  strategy: hybrid               # hybrid | dense | bm25 | full (or a plugin retriever)
+  top_k: 40
+  max_tables: 5
+  rrf_k: 60
+  value_matching: true
+  value_boost: 2.0
+  join_path_completion: true
+  max_join_hops: 3
+  token_budget: 2500
+
+generation:
+  few_shot: true
+  few_shot_k: 3
+  examples_path: null            # JSON/YAML example bank; null = built-in
+  explain_results: true          # short NL explanation of the result (one extra LLM call)
+
+validation:
+  check_schema: true
+  explain: true
+
+correction:
+  enabled: true
+  max_retries: 3
+  widen_on_unknown: true
+
+execution:
+  row_limit: 1000
+  timeout_s: 30
+
+memory:
+  enabled: true
+  max_turns: 5
+
+components:                      # registry names; swap in plugins here
+  indexer: default
+  linker: default
+  generator: llm
+  validator: default
+  executor: safe
+
+logging:
+  level: INFO
+  json: false
+
+server:
+  host: 127.0.0.1
+  port: 8000
+  max_sessions: 1000
+  allow_request_db_url: true     # set false when exposed: SQLite URLs could read any file

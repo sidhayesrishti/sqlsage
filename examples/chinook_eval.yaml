@@ -1,0 +1,129 @@
+# A small hand-written evaluation set for the Chinook sample database, in SQLSage's
+# custom format. Run it with:
+#   sqlsage eval --dataset custom --path examples/chinook_eval.yaml
+# Questions are graded by execution: the gold SQL below is executed and compared with
+# the result of the generated SQL (order-insensitive unless the gold has ORDER BY).
+db_path: chinook.db
+db_id: chinook
+examples:
+  - id: chinook-01
+    difficulty: easy
+    question: How many customers are there?
+    sql: SELECT COUNT(*) FROM Customer
+  - id: chinook-02
+    difficulty: easy
+    question: How many tracks are longer than 5 minutes?
+    sql: SELECT COUNT(*) FROM Track WHERE Milliseconds > 300000
+  - id: chinook-03
+    difficulty: easy
+    question: List the names of all media types.
+    sql: SELECT Name FROM MediaType
+  - id: chinook-04
+    difficulty: easy
+    question: Which customers live in Germany? Give their first and last names.
+    sql: SELECT FirstName, LastName FROM Customer WHERE Country = 'Germany'
+  - id: chinook-05
+    difficulty: easy
+    question: What is the most expensive invoice total?
+    sql: SELECT MAX(Total) FROM Invoice
+  - id: chinook-06
+    difficulty: easy
+    question: How many employees work as Sales Support Agent?
+    sql: SELECT COUNT(*) FROM Employee WHERE Title = 'Sales Support Agent'
+  - id: chinook-07
+    difficulty: medium
+    question: How many tracks belong to the Jazz genre?
+    sql: |-
+      SELECT COUNT(*) FROM Track t JOIN Genre g ON g.GenreId = t.GenreId WHERE g.Name = 'Jazz'
+  - id: chinook-08
+    difficulty: medium
+    question: How many albums has each artist released? Show the artist name and count.
+    sql: |-
+      SELECT ar.Name, COUNT(*) FROM Album al JOIN Artist ar ON ar.ArtistId = al.ArtistId
+      GROUP BY ar.ArtistId, ar.Name
+  - id: chinook-09
+    difficulty: medium
+    question: What are the titles of the albums by Led Zeppelin?
+    sql: |-
+      SELECT al.Title FROM Album al JOIN Artist ar ON ar.ArtistId = al.ArtistId
+      WHERE ar.Name = 'Led Zeppelin'
+  - id: chinook-10
+    difficulty: medium
+    question: What is the total amount invoiced per billing country, highest first?
+    sql: |-
+      SELECT BillingCountry, SUM(Total) AS total FROM Invoice
+      GROUP BY BillingCountry ORDER BY total DESC
+  - id: chinook-11
+    difficulty: medium
+    question: Which 3 genres have the most tracks?
+    sql: |-
+      SELECT g.Name FROM Track t JOIN Genre g ON g.GenreId = t.GenreId
+      GROUP BY g.GenreId, g.Name ORDER BY COUNT(*) DESC LIMIT 3
+  - id: chinook-12
+    difficulty: medium
+    question: What is the average track length in seconds for each media type?
+    sql: |-
+      SELECT m.Name, AVG(t.Milliseconds) / 1000.0 FROM Track t
+      JOIN MediaType m ON m.MediaTypeId = t.MediaTypeId GROUP BY m.MediaTypeId, m.Name
+  - id: chinook-13
+    difficulty: medium
+    question: How many invoices were issued in 2010?
+    sql: SELECT COUNT(*) FROM Invoice WHERE strftime('%Y', InvoiceDate) = '2010'
+  - id: chinook-14
+    difficulty: medium
+    question: Who is the manager that the employee Jane Peacock reports to?
+    sql: |-
+      SELECT m.FirstName, m.LastName FROM Employee e JOIN Employee m ON m.EmployeeId = e.ReportsTo
+      WHERE e.FirstName = 'Jane' AND e.LastName = 'Peacock'
+  - id: chinook-15
+    difficulty: medium
+    question: How many tracks are in the playlist called Grunge?
+    sql: |-
+      SELECT COUNT(*) FROM PlaylistTrack pt JOIN Playlist p ON p.PlaylistId = pt.PlaylistId
+      WHERE p.Name = 'Grunge'
+  - id: chinook-16
+    difficulty: hard
+    question: Which sales support agent has generated the highest total invoice amount?
+    sql: |-
+      SELECT e.FirstName, e.LastName FROM Employee e
+      JOIN Customer c ON c.SupportRepId = e.EmployeeId
+      JOIN Invoice i ON i.CustomerId = c.CustomerId
+      GROUP BY e.EmployeeId, e.FirstName, e.LastName ORDER BY SUM(i.Total) DESC LIMIT 1
+  - id: chinook-17
+    difficulty: hard
+    question: How many distinct customers have bought at least one Jazz track?
+    sql: |-
+      SELECT COUNT(DISTINCT i.CustomerId) FROM Invoice i
+      JOIN InvoiceLine il ON il.InvoiceId = i.InvoiceId
+      JOIN Track t ON t.TrackId = il.TrackId
+      JOIN Genre g ON g.GenreId = t.GenreId WHERE g.Name = 'Jazz'
+  - id: chinook-18
+    difficulty: hard
+    question: How many artists have no albums?
+    sql: |-
+      SELECT COUNT(*) FROM Artist ar
+      WHERE NOT EXISTS (SELECT 1 FROM Album al WHERE al.ArtistId = ar.ArtistId)
+  - id: chinook-19
+    difficulty: hard
+    question: Which artist has the most tracks in the Rock genre?
+    sql: |-
+      SELECT ar.Name FROM Track t JOIN Album al ON al.AlbumId = t.AlbumId
+      JOIN Artist ar ON ar.ArtistId = al.ArtistId JOIN Genre g ON g.GenreId = t.GenreId
+      WHERE g.Name = 'Rock' GROUP BY ar.ArtistId, ar.Name ORDER BY COUNT(*) DESC LIMIT 1
+  - id: chinook-20
+    difficulty: hard
+    question: What is the total revenue from tracks by AC/DC?
+    sql: |-
+      SELECT SUM(il.UnitPrice * il.Quantity) FROM InvoiceLine il
+      JOIN Track t ON t.TrackId = il.TrackId JOIN Album al ON al.AlbumId = t.AlbumId
+      JOIN Artist ar ON ar.ArtistId = al.ArtistId WHERE ar.Name = 'AC/DC'
+  - id: chinook-21
+    difficulty: hard
+    question: Which countries have more than 5 customers?
+    sql: SELECT Country FROM Customer GROUP BY Country HAVING COUNT(*) > 5
+  - id: chinook-22
+    difficulty: hard
+    question: Which customer spent the most money in total? Give the first and last name.
+    sql: |-
+      SELECT c.FirstName, c.LastName FROM Customer c JOIN Invoice i ON i.CustomerId = c.CustomerId
+      GROUP BY c.CustomerId, c.FirstName, c.LastName ORDER BY SUM(i.Total) DESC LIMIT 1
