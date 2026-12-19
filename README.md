@@ -45,19 +45,21 @@ Run read-only (timeout + row limit)
 Rows + SQL + short plain-English answer
 ```
 
-## Why these design choices
+## Design choices
 
-### Why not just send the whole database schema to the LLM?
+### Schema linking: sending only the relevant tables
+
+Sending the whole database schema to the LLM works poorly:
 
 - **Too long:** big databases have hundreds of tables, and local models have small context windows.
 - **Distracting:** irrelevant tables make the model pick the wrong ones.
 - **Slow:** a longer prompt means a slower answer.
 
-So SQLSage sends only the relevant tables (**schema linking**), written as compact `CREATE TABLE`
+Instead, SQLSage sends only the relevant tables, written as compact `CREATE TABLE`
 statements with a few example values per column. If something is still missing, the
 self-correction step adds it later.
 
-### Why hybrid search instead of only vector search?
+### Hybrid search: vector + keyword
 
 Vector search understands meaning ("sales" → the `Invoice.Total` column) but often misses exact
 names and values. Keyword search (BM25) finds exact words like `InvoiceLine` or `Jazz` but
@@ -76,7 +78,7 @@ Two additions for databases:
 - **Join tables:** "customers who bought Jazz tracks" needs `Invoice` and `InvoiceLine` to
   connect `Customer` to `Genre`. SQLSage adds these using the foreign-key graph.
 
-### How is the data kept safe?
+### Read-only safety
 
 The rule is simple: **SQLSage never modifies data.** Several independent layers enforce it:
 
@@ -87,7 +89,7 @@ The rule is simple: **SQLSage never modifies data.** Several independent layers 
 3. **Limits:** every query has a timeout and a row limit (1000 by default).
 4. **In Docker:** the app also logs in to PostgreSQL as a user that can only read.
 
-### What happens when the LLM writes bad SQL?
+### Self-correction
 
 Before running anything, SQLSage checks the SQL. If there is a problem, the exact error goes back
 to the LLM, which tries again (up to 3 times):
