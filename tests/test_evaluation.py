@@ -25,7 +25,12 @@ from sqlsage.evaluation import (
     results_match,
     run_evaluation,
 )
-from sqlsage.evaluation.metrics import linking_recall, normalize_value, percentile
+from sqlsage.evaluation.metrics import (
+    linking_precision,
+    linking_recall,
+    normalize_value,
+    percentile,
+)
 from sqlsage.evaluation.runner import check_llm, linking_ablations, load_records, select_examples
 from tests.conftest import make_store_db as _make_store_db
 from tests.fakes import FakeLLM
@@ -116,6 +121,12 @@ def test_linking_recall() -> None:
     assert linking_recall(["A", "B"], ["a", "c"]) == 0.5
     assert linking_recall([], ["x"]) == 1.0
     assert linking_recall(["A"], []) == 0.0
+
+
+def test_linking_precision() -> None:
+    assert linking_precision(["A", "B"], ["a", "c", "d", "b"]) == 0.5
+    assert linking_precision(["A"], []) == 0.0
+    assert linking_precision([], ["x"]) == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -422,9 +433,12 @@ def test_linking_only_evaluation(
     full_schema = next(a for a in report.ablations if a.name == "full_schema")
     assert full_schema.metrics["linking_recall"] == 1.0
     assert full_schema.metrics["avg_linked_tables"] == 11
+    # Showing all 11 tables is maximally recall-safe and minimally precise.
+    full = next(a for a in report.ablations if a.name == "full")
+    assert full.metrics["linking_precision"] > full_schema.metrics["linking_precision"]
     assert "execution_accuracy" not in full_schema.metrics
     md = (Path(report.output_dir) / "report.md").read_text(encoding="utf-8")
-    assert "| full_schema | 100.0% | 100.0% | 11" in md
+    assert "| full_schema | 100.0% | 100.0% |" in md
     assert "Skipped (no effect on linking): no_correction, no_few_shot" in md
 
 

@@ -8,6 +8,7 @@ from sqlsage.evaluation.datasets import (
     load_spider,
 )
 from sqlsage.evaluation.metrics import (
+    linking_precision,
     linking_recall,
     query_is_ordered,
     referenced_tables,
@@ -24,6 +25,7 @@ __all__ = [
     "Evaluator",
     "ExampleRecord",
     "compute_metrics",
+    "linking_precision",
     "linking_recall",
     "load_bird",
     "load_custom",

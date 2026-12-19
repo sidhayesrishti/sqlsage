@@ -11,9 +11,13 @@ match if they return the same rows:
   multiset, so this stays cheap;
 * with values normalised: ``1 == 1.0 == True``, floats compared to 6 decimal places.
 
-**Schema linking recall.** The fraction of tables referenced by the gold SQL
-(CTE names excluded) that the linker put in the schema subset. "Coverage" is
-the share of questions with recall 1.0, i.e. every needed table was shown.
+**Schema linking recall / precision.** Recall is the fraction of tables
+referenced by the gold SQL (CTE names excluded) that the linker put in the
+schema subset; "coverage" is the share of questions with recall 1.0, i.e. every
+needed table was shown. Precision is the fraction of shown tables the gold SQL
+actually uses, so it penalises padding the prompt with irrelevant tables.
+These are *set* metrics, not ranking metrics (MRR, NDCG): the generator sees
+the subset as a whole, so the order inside it is not something it experiences.
 """
 
 from __future__ import annotations
@@ -145,6 +149,14 @@ def linking_recall(gold_tables: Iterable[str], linked_tables: Iterable[str]) -> 
         return 1.0
     linked = {t.lower() for t in linked_tables}
     return len(gold & linked) / len(gold)
+
+
+def linking_precision(gold_tables: Iterable[str], linked_tables: Iterable[str]) -> float:
+    linked = {t.lower() for t in linked_tables}
+    if not linked:
+        return 0.0
+    gold = {t.lower() for t in gold_tables}
+    return len(gold & linked) / len(linked)
 
 
 def percentile(values: Sequence[float], q: float) -> float:

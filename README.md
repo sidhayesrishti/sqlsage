@@ -1,588 +1,321 @@
 # SQLSage
 
-**Ask questions about your database in plain English, fully locally.**
+Ask questions about your database in plain English, fully offline. SQLSage finds the parts of
+the database that matter for your question, has a local LLM write the SQL, checks the SQL, fixes
+its own mistakes and runs it **read-only**, so your data can never be changed. Works with SQLite
+and PostgreSQL.
 
-SQLSage is a Text-to-SQL system that runs entirely on your machine. A local LLM (via
-[Ollama](https://ollama.com)) writes the SQL, local sentence-transformer embeddings find the
-relevant part of the schema, and a strictly read-only executor runs the query. No data,
-schema or question leaves your computer.
-
-```text
-$ sqlsage query sqlite:///examples/chinook.db "Which customers in Germany bought Jazz tracks?"
-╭─ SQL ──────────────────────────────────────────────────────────────────────────────╮
-│ SELECT DISTINCT c.FirstName, c.LastName                                            │
-│ FROM Customer AS c                                                                 │
-│ JOIN Invoice AS i ON i.CustomerId = c.CustomerId                                   │
-│ JOIN InvoiceLine AS il ON il.InvoiceId = i.InvoiceId                               │
-│ JOIN Track AS t ON t.TrackId = il.TrackId                                          │
-│ JOIN Genre AS g ON g.GenreId = t.GenreId                                           │
-│ WHERE c.Country = 'Germany' AND g.Name = 'Jazz'                                    │
-╰────────────────────────────────────────────────────────────────────────────────────╯
- FirstName   LastName
- Fynn        Zimmermann
- Niklas      Schröder
-Answer: Two customers in Germany bought Jazz tracks: Fynn Zimmermann and Niklas Schröder.
-1 attempt · tables: Customer, Invoice, Genre, Track, InvoiceLine · 3.41s
-```
-
-*(The answer text and timing are illustrative. The SQL and rows are what this query returns
-on the real Chinook database.)*
-
-**Highlights**
-
-- **Hybrid schema linking:** dense and BM25 retrieval fused with Reciprocal Rank Fusion, plus
-  matching of database values mentioned in the question ("Germany" → `Customer.Country`), plus
-  join-path completion that adds the bridge tables needed to connect what was retrieved.
-- **Validated generation with self-correction:** every query is parsed, checked against the
-  schema and dry-run with `EXPLAIN` before it runs. Failures go back to the model with
-  actionable messages, and the schema shown to it is widened when it reaches for a table it
-  was not shown.
-- **Read-only by construction:** three independent layers (static SQL guard, read-only
-  connection and transaction, timeouts and row caps), and a fourth (a read-only database
-  role) in Docker.
-- **Pluggable:** every component implements an abstract interface and is chosen by name in
-  `config.yaml`. Third-party packages can register their own.
-- **Measured:** an evaluation harness for Spider, BIRD and your own question sets, with
-  execution accuracy, linking recall, self-correction rescue rate, per-stage latency and
-  ablations.
-
----
-
-## Contents
-
-- [Architecture](#architecture)
-- [Design reasoning](#design-reasoning)
-- [Setup](#setup)
-- [Usage](#usage)
-- [Configuration](#configuration)
-- [Evaluation](#evaluation)
-- [Results](#results)
-- [Project layout](#project-layout)
-- [Known limitations](#known-limitations)
-- [Future work](#future-work)
-
----
-
-## Architecture
-
-SQLSage is a **microkernel with plugins**. The pipeline only talks to abstract interfaces
-(`sqlsage/core/interfaces.py`). Every concrete component is registered under a name and
-chosen in config, so swapping the retriever, the LLM or the validator never touches the
-pipeline.
+**Architecture: Microkernel + Plugin.** A small core runs the pipeline, and every component
+(retriever, LLM, validator, executor ...) is a plugin behind an abstract interface. You can swap
+one in `config.yaml` without touching the pipeline. A single monolithic script would make every
+change risky, and a full workflow engine would be overkill for a local tool.
 
 ```text
-                              OFFLINE: sqlsage index <db_url>
-  ┌───────────────────────────────────────────────────────────────────────────────────────┐
-  │  database ──► introspect ──► sample values ──► (optional) LLM descriptions            │
-  │  (read-only)  tables, cols,   top-k per column,  cached per table                      │
-  │               PKs, FKs        skips PII / high-cardinality                             │
-  │                                   │                                                    │
-  │                                   ▼                                                    │
-  │              table + column documents ─┬─► vector index   (ChromaDB / numpy)           │
-  │                                        ├─► BM25 index     (identifier-aware tokens)    │
-  │                                        └─► FK join graph  (networkx; inferred FKs)     │
-  │              manifest.json: fingerprint = hash(schema structure + index settings)      │
-  │              → rebuilt only when the schema or an index setting changes                │
-  └───────────────────────────────────────────────────────────────────────────────────────┘
+Database (SQLite / PostgreSQL)
+    │
+    ▼
+Schema Reader (tables, columns, keys) + Value Sampler (example values, skips private columns)
+    │
+    ├──▶ Vector Index  (meaning-based search)
+    ├──▶ BM25 Index    (keyword search)
+    └──▶ Join Graph    (how tables connect via foreign keys)
 
-                              ONLINE: one question
-  question ─► [memory] rewrite follow-up into a standalone question ("and in 2010?")
-                  │
-                  ▼
-           ┌─ SCHEMA LINKING ──────────────────────────────────────────────────────────┐
-           │ dense top-k ──┐                                                            │
-           │ BM25  top-k ──┼─► RRF fusion ─► table scores ─► top N tables               │
-           │ value matches ┘ (weighted list)                     │                      │
-           │                                 join-path completion (bridge tables)       │
-           │                                 render compact DDL within token budget     │
-           └────────────────────────────────────────────────────────────────────────────┘
-                  │ schema subset                         ▲ widen(missing names)
-                  ▼                                       │
-           ┌─ SELF-CORRECTION LOOP (≤ 1 + max_retries attempts) ──────────────────────┐
-           │ few-shot examples + history ─► LLM ─► extract SQL                          │
-           │   ─► validate: parse/transpile ─► safety guard ─► schema check ─► EXPLAIN   │
-           │   ─► execute (read-only, timeout, row cap)                                 │
-           │ on failure: error + failed SQL fed back; unknown table/column ⇒ widen      │
-           └────────────────────────────────────────────────────────────────────────────┘
-                  │ rows
-                  ▼
-           result + final SQL + attempts + explanation (empty results flagged, not invented)
+User Question
+    │
+    ▼
+Follow-up Rewriting ("and in 2010?" → full question)
+    │
+    ▼
+Schema Linking
+    ├── Vector search + keyword search, merged with RRF
+    ├── Value matching ("Germany" → Customer.Country)
+    └── Add the tables needed to join everything
+    │
+    ▼
+LLM writes SQL (with similar example questions)
+    │
+    ▼
+Check: valid SQL? read-only? tables/columns exist? EXPLAIN OK?
+    │            │
+    │            └── no → send the error back to the LLM and retry (max 3)
+    ▼
+Run read-only (timeout + row limit)
+    │
+    ▼
+Rows + SQL + short plain-English answer
 ```
 
-Components and their built-in implementations:
+## Why these design choices
 
-| Interface | Built-ins (registry names) | Config key |
-|---|---|---|
-| `LLMClient` | `ollama`, `openai_compatible` | `llm.provider` |
-| `Embedder` | `sentence_transformers`, `hashing` | `embedding.provider` |
-| `SchemaIndexer` | `default` | `components.indexer` |
-| `Retriever` | `hybrid`, `dense`, `bm25` | `retrieval.strategy` (`full` = no retrieval) |
-| `SchemaLinker` | `default` | `components.linker` |
-| `SQLGenerator` | `llm` | `components.generator` |
-| `SQLValidator` | `default` | `components.validator` |
-| `QueryExecutor` | `safe` | `components.executor` |
+### Why not just send the whole database schema to the LLM?
 
-**Writing a plugin.** Expose an entry point in the `sqlsage.plugins` group that receives the
-registry:
+- **Too long:** big databases have hundreds of tables, and local models have small context windows.
+- **Distracting:** irrelevant tables make the model pick the wrong ones.
+- **Slow:** a longer prompt means a slower answer.
 
-```toml
-# your package's pyproject.toml
-[project.entry-points."sqlsage.plugins"]
-my_plugin = "my_package:register"
+So SQLSage sends only the relevant tables (**schema linking**), written as compact `CREATE TABLE`
+statements with a few example values per column. If something is still missing, the
+self-correction step adds it later.
+
+### Why hybrid search instead of only vector search?
+
+Vector search understands meaning ("sales" → the `Invoice.Total` column) but often misses exact
+names and values. Keyword search (BM25) finds exact words like `InvoiceLine` or `Jazz` but
+misses synonyms. SQLSage runs both and merges the rankings with **Reciprocal Rank Fusion (RRF)**:
+
+```text
+score(item) = Σ 1 / (60 + rank of the item in each search)
 ```
 
-```python
-# my_package/__init__.py
-from sqlsage.core.interfaces import Retriever
+RRF uses ranks, not raw scores, so the two searches don't need to be on the same scale.
 
+Two additions for databases:
 
-class KeywordRetriever(Retriever):
-    def __init__(self, index):
-        self.index = index
+- **Value matching:** if the question mentions a value stored in the database ("Germany"),
+  the column holding it is boosted, and the model is told the exact spelling to use.
+- **Join tables:** "customers who bought Jazz tracks" needs `Invoice` and `InvoiceLine` to
+  connect `Customer` to `Genre`. SQLSage adds these using the foreign-key graph.
 
-    @classmethod
-    def from_config(cls, config, **deps):  # deps: index, llm, executor, db_url, ...
-        return cls(deps["index"])
+### How is the data kept safe?
 
-    def retrieve(self, question, k):
-        return self.index.bm25.search(question, k)
+The rule is simple: **SQLSage never modifies data.** Several independent layers enforce it:
 
+1. **SQL check:** only a single `SELECT` query is allowed. `INSERT`, `UPDATE`, `DELETE`, `DROP`,
+   `PRAGMA`, multiple statements and hidden writes inside a `SELECT` are all rejected.
+2. **Read-only connection:** even if the check missed something, the database itself refuses
+   to write (SQLite read-only mode; PostgreSQL read-only transactions).
+3. **Limits:** every query has a timeout and a row limit (1000 by default).
+4. **In Docker:** the app also logs in to PostgreSQL as a user that can only read.
 
-def register(registry):
-    registry.add("retriever", "keyword", KeywordRetriever)
-```
+### What happens when the LLM writes bad SQL?
 
-Then set `retrieval.strategy: keyword`. Plugins load lazily, and a broken plugin is logged
-and skipped instead of crashing the app.
+Before running anything, SQLSage checks the SQL. If there is a problem, the exact error goes back
+to the LLM, which tries again (up to 3 times):
 
----
+- If the model used a **table or column that doesn't exist**, it gets a helpful hint ("Did you
+  mean `GenreId`?"), and the missing table is added to the schema it sees.
+- Common dialect mistakes (like `TOP 5` instead of `LIMIT 5`) are fixed automatically.
 
-## Design reasoning
+### Reducing wrong answers
 
-The full list of design decisions (55 of them, each with its reasoning and the alternatives
-considered) is in [DECISIONS.md](DECISIONS.md). The most important are summarised here.
+- **Temperature 0:** the model gives its most likely answer, not a creative one.
+- **Strict prompt:** use only the tables and columns shown.
+- **Exact values:** the model sees how values are actually stored (`'USA'`, not `'usa'`).
+- **Honest empty results:** if no rows match, SQLSage says so instead of asking the LLM to
+  "explain" nothing, which could produce a made-up answer.
+- **The SQL is always shown**, so you can check what was actually run.
 
-### Schema linking: why hybrid, why values, why join paths
+### Conversation memory
 
-Small local models do much better with a short, relevant schema than with a 200-table dump,
-but **a table missing from the prompt makes the correct query impossible**. Linking is tuned
-for recall first and size second.
+The last 5 questions (with their SQL) are remembered. A follow-up like "and in 2010?" is rewritten
+into a full question ("How many invoices were issued in 2010?") before searching, so every later
+step works on a clear, standalone question.
 
-- **Dense retrieval** (`bge-small-en-v1.5`) handles paraphrase: "sales" finds
-  `Invoice.Total`. It is weak on exact identifiers and literal values.
-- **BM25** over identifier-aware tokens (`InvoiceLine`, `invoice_line` and "invoice lines"
-  all become `invoice line`, with a light plural stemmer) is strong exactly where
-  embeddings are weak: exact names and values. On real Chinook, "longest songs in the
-  **Jazz** genre" is found by BM25 through the stored value `Jazz`, while dense misses
-  `Genre.Name`. "Total **sales** per country" is the reverse.
-- **Reciprocal Rank Fusion** combines the two using ranks only. BM25 scores and cosine
-  similarities are not on comparable scales, and RRF needs no tuning: a document both
-  retrievers rank moderately well beats one that only one of them ranks first.
-- **Value matching.** At indexing time each low-cardinality column stores its full set of
-  distinct values (up to 200). Questions are matched against these as normalised token
-  phrases, and hits are fused as an extra, weighted RRF list. The prompt shows the stored
-  spelling (`question value: 'USA'`), so the model writes `= 'USA'` instead of `= 'usa'`.
-  Values made only of words from the schema's own names are ignored unless quoted: an album
-  titled "City" must not capture "average total by billing city".
-- **Join-path completion.** Retrieval finds the tables a question is *about*, not the tables
-  needed to *connect* them. A greedy Steiner-tree heuristic over the FK graph adds bridge
-  tables ("customers who bought Jazz tracks" needs `Invoice`, `InvoiceLine` and `Track`).
-  Foreign keys are inferred from naming conventions when the database does not declare them.
-- **A token budget, applied gently.** The subset is rendered as compact `CREATE TABLE` DDL
-  with inline `REFERENCES` and sample values as comments. When over budget, the cheapest
-  information goes first: sample values on columns retrieval did not link, then per-table
-  column pruning starting with the least relevant table (pruned columns stay listed by
-  name), and only then whole tables.
-- **Widening on failure.** If the model uses a table or column that does not exist, the
-  correction loop asks the linker to widen the subset with exactly those identifiers before
-  retrying.
+More detail on every decision: [DECISIONS.md](DECISIONS.md).
 
-### Safety: why the executor cannot modify data
-
-The requirement is absolute: *the executor must never modify data*. No single mechanism is
-trusted with it.
-
-1. **Static guard (sqlglot).** The query must parse to exactly one statement whose root is a
-   `SELECT` or set operation. The whole tree is then walked for forbidden nodes, because
-   writes can hide inside a SELECT: `WITH d AS (DELETE ... RETURNING *) SELECT ...`,
-   `SELECT ... INTO`, `FOR UPDATE`, `PRAGMA`, `ATTACH`, `COPY`, `SET`. Side-effecting
-   functions are rejected too (`load_extension`, `pg_read_file`, `lo_import`, `dblink`,
-   `set_config`, `nextval`, ...). About 55 attack queries are in the tests.
-2. **The database refuses writes anyway.**
-   - **SQLite:** opened with `mode=ro`, `PRAGMA query_only=ON`, and an *authorizer callback*
-     that denies every action except reads. The authorizer matters: testing showed that under
-     `mode=ro` alone, `ATTACH` plus `VACUUM INTO` could still create files once `query_only`
-     was turned off.
-   - **PostgreSQL:** `default_transaction_read_only=on` at connect, `SET TRANSACTION READ
-     ONLY` per query, and a rollback in all cases.
-
-   Tests deliberately bypass layer 1 and check that layer 2 still blocks writes.
-3. **Resource limits.** A statement timeout (Postgres `statement_timeout`; SQLite via a
-   progress handler) and a row cap applied with `fetchmany`. The SQL is never rewritten with
-   `LIMIT`, so what is shown is exactly what ran.
-4. **In Docker,** the app also connects as a Postgres role that only has `SELECT` grants.
-
-Indexing (introspection and value sampling) goes through the same read-only executor.
-
-### Generation, validation and self-correction
-
-- **Prompts.** One system message (rules plus dialect-specific tips, e.g. `strftime` on
-  SQLite and `EXTRACT` on Postgres) and one user message (schema, few-shot examples,
-  conversation, question, earlier failed attempts). Few-shot examples are retrieved by
-  *question shape* (DAIL-SQL style), keeping words like "most", "each" and "never" that
-  determine the SQL structure.
-- **Extraction** handles fenced blocks, prose, `<think>` reasoning, truncated output and
-  unfenced SQL.
-- **Validation** stops at the first failing stage, so the model fixes the most basic problem
-  first:
-  1. **parse**, transpiling from another dialect if needed (`SELECT TOP 5` → `LIMIT 5`);
-  2. **safety**;
-  3. **scope-aware schema check** with suggestions ("Column Track.Genre does not exist. Did
-     you mean GenreId?");
-  4. **EXPLAIN** dry-run. If EXPLAIN fails, sqlglot's regenerated SQL is tried once, which
-     fixes e.g. `ILIKE` on SQLite with no extra LLM call.
-- **Correction** runs up to 3 retries with every earlier error in the prompt. It widens the
-  schema on unknown names, calls out repeated queries, and stops immediately if the LLM is
-  unreachable.
-- **Empty results are a result, not a failure.** They are flagged, and the explanation step
-  never sends an empty table to the LLM, because a model asked to "explain" nothing tends to
-  invent an answer.
-
----
-
-## Setup
-
-Requirements: **Python 3.10+** and, for end-to-end answers, **[Ollama](https://ollama.com/download)**.
+## Installation
 
 ```bash
-git clone <this repo> sqlsage && cd sqlsage
-python -m venv .venv
-source .venv/bin/activate              # Windows: .venv\Scripts\activate
-pip install -e ".[all]"                # ml (embeddings, Chroma), postgres, api
-# or a minimal install: pip install -e .   (BM25 + hashing embedder, SQLite only)
+git clone https://github.com/sidhayesrishti/sqlsage.git && cd sqlsage
+pip install -e ".[all]"
 
-ollama pull qwen2.5-coder:7b           # ~4.7 GB; qwen2.5-coder:3b is a lighter option
-python examples/setup_chinook.py       # downloads the Chinook sample DB (offline fallback included)
-```
-
-The first `sqlsage index` downloads the embedding model (`BAAI/bge-small-en-v1.5`, about
-130 MB) from the Hugging Face hub. After that everything runs offline (set
-`HF_HUB_OFFLINE=1` to make sure).
-
-> **Troubleshooting the model download.** If it fails with `401 Unauthorized`, an expired
-> Hugging Face token is stored on your machine and is being sent even for this public
-> model. Run `huggingface-cli logout`, or set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`. Without
-> network access at all, set `embedding.provider: hashing` (a model-free embedder; lower
-> retrieval quality).
-
-### Docker (API + PostgreSQL + Ollama)
-
-```bash
+# Or with Docker (API + PostgreSQL + Ollama)
 docker compose up -d --build
-curl -s localhost:8000/query -H 'content-type: application/json' \
-     -d '{"question": "Which 5 artists have the most tracks?"}'
 ```
 
-The stack starts Postgres and loads Chinook into it (snake_case names, read-only role for
-the app), pulls the LLM into Ollama, and serves the API on `127.0.0.1:8000`. To use a smaller
-model: `SQLSAGE_LLM_MODEL=qwen2.5-coder:3b docker compose up -d`. A commented block in
-`docker-compose.yml` enables an NVIDIA GPU for Ollama.
+### Prerequisites
 
----
+- Python 3.10+
+- [Ollama](https://ollama.com) running locally (for the LLM)
+
+```bash
+ollama pull qwen2.5-coder:7b          # the LLM (~4.7 GB)
+python examples/setup_chinook.py      # a sample music-store database to try
+```
+
+The first run downloads a small embedding model (~130 MB); after that everything works offline.
 
 ## Usage
 
 ### CLI
 
 ```bash
-sqlsage index sqlite:///examples/chinook.db                # build indexes (no-op if up to date)
-sqlsage query sqlite:///examples/chinook.db "Top 5 genres by revenue"
-sqlsage query <db_url> "..." --json                        # full result as JSON
-sqlsage query <db_url> "..." --strategy bm25 --no-correction --row-limit 100
-sqlsage chat  sqlite:///examples/chinook.db                # conversation with follow-ups
-sqlsage status                                             # every indexed database
-sqlsage eval  --dataset custom --path examples/chinook_eval.yaml
-sqlsage serve --port 8000                                  # HTTP API
+# Index a database (only rebuilds when the schema changes)
+sqlsage index sqlite:///examples/chinook.db
+
+# Ask one question
+sqlsage query sqlite:///examples/chinook.db "Which 5 artists have the most tracks?"
+
+# Interactive chat
+sqlsage chat sqlite:///examples/chinook.db
+
+# Check index status
+sqlsage status
 ```
 
-Database URLs are SQLAlchemy URLs: `sqlite:///path/to/file.db`, or
-`postgresql://user:pass@host:5432/dbname` (driver: `psycopg`, from the `postgres` extra).
+PostgreSQL works the same way: `postgresql://user:password@host:5432/dbname`.
 
-Options shared by `query` and `chat`: `--strategy`, `--model`, `--examples PATH`,
-`--no-correction`, `--no-few-shot`, `--no-explain`, `--row-limit`. Global options:
-`--config PATH`, `-v` / `-vv`, `--json-logs`.
+### Chat commands
 
-In `chat`:
+Inside `sqlsage chat`:
 
-```text
-sqlsage> How many invoices were issued in 2009?
-sqlsage> and in 2010?              ← rewritten to "How many invoices were issued in 2010?"
-sqlsage> /sql                      ← the SQL (and attempts) behind the last answer
-sqlsage> /schema Invoice           ← one table's definition (/schema lists all tables)
-sqlsage> /history   /clear   /help   /quit
-```
+- `/sql`: show the SQL behind the last answer
+- `/schema`: list tables (`/schema Invoice` shows one table)
+- `/history`: show the conversation
+- `/clear`: forget the conversation
+- `/quit`: exit
 
-### HTTP API
-
-`sqlsage serve` (or Docker) exposes:
-
-| Method | Path | Body / params | Returns |
-|---|---|---|---|
-| `GET` | `/health` | | `{"status": "ok", "version"}` |
-| `GET` | `/status` | `?db_url=` (optional) | index status, without rebuilding |
-| `POST` | `/index` | `{"db_url"?, "force"?}` | index status after (re)building |
-| `POST` | `/query` | `{"question", "db_url"?, "session_id"?, "max_rows"?}` | result + `session_id` |
-| `DELETE` | `/sessions/{id}` | `?db_url=` | forget a conversation |
+### API server
 
 ```bash
-curl -s localhost:8000/query -H 'content-type: application/json' \
-     -d '{"question": "How many tracks are longer than 5 minutes?"}'
-# → {"success": true, "sql": "SELECT COUNT(*) ...", "rows": [[1069]], "row_count": 1,
-#    "explanation": "...", "attempts": [...], "schema_tables": [...],
-#    "stage_latency_ms": {...}, "session_id": "9f1c..."}
-
-# follow-up in the same conversation
-curl -s localhost:8000/query -H 'content-type: application/json' \
-     -d '{"question": "and shorter than 1 minute?", "session_id": "9f1c..."}'
+sqlsage serve --port 8000
 ```
 
-`db_url` defaults to `database.url` from config. A question the system could not answer
-returns `200` with `"success": false` and the attempts. HTTP errors mean bad input (`400`,
-`422`), an unknown session (`404`) or an unreachable LLM (`502`). Interactive docs are at
-`/docs`.
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/query` | Ask a question (send `session_id` for follow-ups) |
+| `POST` | `/index` | Index a database |
+| `GET` | `/status` | Index status |
+| `GET` | `/health` | Health check |
 
-### Python
-
-```python
-from sqlsage.core.config import load_config
-from sqlsage.core.pipeline import Pipeline
-from sqlsage.memory import ConversationMemory
-
-config = load_config()  # ./config.yaml + env overrides
-with Pipeline.from_config(config, "sqlite:///examples/chinook.db") as pipeline:
-    memory = ConversationMemory()
-    result = pipeline.query("Which genre has the most tracks?", memory=memory)
-    print(result.sql, result.rows, result.explanation)
-    follow_up = pipeline.query("and the fewest?", memory=memory)
+```bash
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"db_url": "sqlite:///examples/chinook.db", "question": "How many customers are there?"}'
 ```
 
----
+The response includes the SQL, the rows, a short answer and a `session_id` for follow-ups.
 
 ## Configuration
 
-Settings come from, lowest to highest precedence:
-
-1. built-in defaults;
-2. `config.yaml` (or `--config` / `$SQLSAGE_CONFIG`);
-3. environment variables `SQLSAGE_<SECTION>_<KEY>`;
-4. CLI flags.
-
-Unknown keys are errors, so typos never pass silently. [config.yaml](config.yaml) documents
-every setting. The most useful ones:
-
-| Key | Default | Meaning |
-|---|---|---|
-| `llm.provider` / `llm.model` | `ollama` / `qwen2.5-coder:7b` | `openai_compatible` works with llama.cpp server, vLLM, LM Studio, ... |
-| `llm.base_url` | `http://localhost:11434` | |
-| `llm.num_ctx` | `8192` | Ollama context window (Ollama's own default of 2048 truncates schema prompts) |
-| `embedding.model` | `BAAI/bge-small-en-v1.5` | any sentence-transformers model; `provider: hashing` for no model |
-| `index.dir` | `.sqlsage` | where indexes are stored, one directory per database |
-| `index.pii_patterns` | email, phone, ssn, password, ... | columns never sampled |
-| `index.describe_with_llm` | `false` | generate and cache table/column descriptions at index time |
-| `retrieval.strategy` | `hybrid` | `hybrid`, `dense`, `bm25`, `full`, or a plugin retriever |
-| `retrieval.max_tables` / `token_budget` | `5` / `2500` | linking size limits |
-| `retrieval.value_matching` / `join_path_completion` | `true` / `true` | |
-| `generation.few_shot_k` / `examples_path` | `3` / built-in bank | e.g. `examples/chinook_examples.yaml` |
-| `generation.explain_results` | `true` | the plain-English answer (one extra LLM call) |
-| `correction.max_retries` | `3` | |
-| `execution.row_limit` / `timeout_s` | `1000` / `30` | |
-| `memory.max_turns` | `5` | turns kept per conversation |
-| `server.allow_request_db_url` | `true` | set `false` when the API is reachable by others |
-
-Examples: `SQLSAGE_LLM_MODEL=llama3.1:8b`, `SQLSAGE_RETRIEVAL_STRATEGY=bm25`,
-`SQLSAGE_EXECUTION_ROW_LIMIT=200`.
-
----
-
-## Evaluation
-
-The harness reports, per configuration:
-
-- **Execution accuracy (EX).** Predicted and gold SQL are both executed. Results must match as
-  row multisets (as ordered lists if the gold query has a top-level `ORDER BY`), up to column
-  order, with numeric normalisation.
-- **Valid SQL rate**, and the **first-try** valid rate.
-- **Self-correction rescue rate:** of the questions whose first attempt failed, the share that
-  ended with valid SQL (and the share that ended *correct*).
-- **Schema linking recall:** the share of gold-SQL tables present in the linked subset,
-  measured *before* any widening. **Coverage** is the share of questions where every gold
-  table was present.
-- **Per-stage latency** (mean / p50 / p95): rewrite, link, examples, generate, validate,
-  widen, execute, total.
-
-### Datasets (not downloaded for you)
-
-| Dataset | Get it from | `--path` points at |
-|---|---|---|
-| Spider 1.0 | https://yale-lily.github.io/spider (the `spider.zip` download) | the extracted folder containing `dev.json` and `database/` |
-| BIRD | https://bird-bench.github.io (the dev set) | the folder containing `dev.json` and `dev_databases/` (or its parent) |
-| Custom | write your own YAML/JSON (see below) | the file |
-
-A custom set is a list of question/SQL pairs for any database:
+All settings live in [config.yaml](config.yaml). The most useful ones:
 
 ```yaml
-db_path: chinook.db           # relative to this file, or use db_url: postgresql://...
-examples:
-  - id: q1
-    difficulty: easy          # optional; EX is broken down by difficulty
-    question: How many customers are there?
-    sql: SELECT COUNT(*) FROM Customer
+llm:
+  provider: ollama                # or "openai_compatible"
+  model: qwen2.5-coder:7b         # any Ollama model
+  temperature: 0.0
+
+embedding:
+  model: BAAI/bge-small-en-v1.5   # local embedding model
+
+retrieval:
+  strategy: hybrid                # hybrid | dense | bm25 | full (whole schema)
+  max_tables: 5
+
+correction:
+  max_retries: 3
+
+execution:
+  row_limit: 1000
+  timeout_s: 30
 ```
 
-[examples/chinook_eval.yaml](examples/chinook_eval.yaml) is a ready-made set of 22 questions
-for Chinook.
-
-### Running
+Environment variables override the file: `SQLSAGE_<SECTION>_<KEY>`, for example:
 
 ```bash
-# Linking only: no LLM needed, takes seconds. Compares retrieval strategies.
-sqlsage eval --dataset custom --path examples/chinook_eval.yaml --linking-only --ablation all
-
-# End to end on Chinook (needs Ollama)
-sqlsage eval --dataset custom --path examples/chinook_eval.yaml
-
-# Spider dev, 200 random questions, every ablation
-sqlsage eval --dataset spider --path data/spider --limit 200 --seed 0 --ablation all
-
-# BIRD dev (evidence hints are appended to questions; --no-evidence disables that)
-sqlsage eval --dataset bird --path data/bird --limit 300 --seed 0
+export SQLSAGE_LLM_MODEL=llama3.1:8b
+export SQLSAGE_RETRIEVAL_STRATEGY=bm25
 ```
 
-Ablations each change exactly one thing relative to `full`:
-
-| Ablation | Change |
-|---|---|
-| `full` | the configured system |
-| `full_schema` | no retrieval: whole schema in the prompt |
-| `dense`, `bm25` | a single retriever instead of hybrid |
-| `no_value_matching` | no value-match list |
-| `no_correction` | single attempt, no retries or widening |
-| `no_few_shot` | no retrieved examples |
-
-Each run writes `eval_results/<dataset>-<timestamp>/` containing `report.json` (all metrics),
-`report.md` (tables, latency, sample failures) and `records-<ablation>.jsonl` (one record per
-question, for error analysis). During evaluation, explanations and conversation memory are
-off and the row limit is raised to 100,000. Gold queries that fail are excluded from EX, not
-counted as model errors.
-
----
-
-## Results
-
-### Schema linking on Chinook (measured)
-
-`sqlsage eval --dataset custom --path examples/chinook_eval.yaml --linking-only --ablation all`
-with `bge-small-en-v1.5`, on the 22 questions in `examples/chinook_eval.yaml` (11-table
-schema):
-
-| Strategy | Table recall | Coverage (all gold tables present) | Avg tables shown | Avg schema tokens |
-|---|---:|---:|---:|---:|
-| **hybrid (full)** | **96.6%** | **90.9%** | 5.55 | 580 |
-| dense only | 95.5% | 86.4% | 5.55 | 546 |
-| BM25 only | 95.5% | 90.9% | 4.36 | 511 |
-| hybrid, no value matching | 96.6% | 90.9% | 5.55 | 577 |
-| full schema (no retrieval) | 100% | 100% | 11 | 1080 |
-
-On a schema this small, hybrid linking keeps nearly all needed tables while showing about
-half the schema. The gap between the strategies is expected to widen on large schemas, where
-the full schema no longer fits in a local model's context. With 22 questions, one question
-is 4.5 points, so treat these as a sanity check, not a benchmark.
-
-### End-to-end accuracy
-
-To be filled in by running the commands in [Evaluation](#evaluation) with a local model. The
-harness produces this table directly (`report.md`, "Summary"):
-
-| Dataset | Model | Ablation | EX | Valid SQL | Rescue rate | Linking recall | p50 latency |
-|---|---|---|---:|---:|---:|---:|---:|
-| Chinook (22) | qwen2.5-coder:7b | full | — | — | — | — | — |
-| Chinook (22) | qwen2.5-coder:7b | no_correction | — | — | — | — | — |
-| Spider dev (200) | qwen2.5-coder:7b | full | — | — | — | — | — |
-| Spider dev (200) | qwen2.5-coder:7b | full_schema | — | — | — | — | — |
-| BIRD dev (300) | qwen2.5-coder:7b | full | — | — | — | — | — |
-
----
-
-## Project layout
+## Project structure
 
 ```text
 sqlsage/
-  core/          config, typed models (pydantic), interfaces (ABCs), registry, logging, pipeline
-  schema/        introspection, value sampling (PII-aware), LLM descriptions
-  index/         tokenizer, documents, BM25, vector stores, embedders, FK graph, indexer
-  linking/       retrievers, RRF fusion, value matcher, join paths, DDL renderer, linker
-  generation/    LLM clients, prompts, few-shot bank, SQL extraction, explanations
-  validation/    parse/transpile, scope-aware schema check, EXPLAIN validator
-  correction/    self-correction loop
-  execution/     read-only guard, database backends, safe executor
-  memory/        follow-up rewriting, conversation memory, session store
-  evaluation/    dataset loaders, metrics, runner/ablations, reports
-  api/           FastAPI app
-  cli.py, ui.py  Click CLI and Rich rendering
-examples/        Chinook setup, few-shot bank, evaluation set, SQLite → Postgres seeder
-tests/           pytest suite (no Ollama, Postgres or network needed)
-docker/          Postgres init (read-only role)
-DECISIONS.md     every design decision, with reasoning
+├── core/          # data types, config, plugin registry, main pipeline
+├── schema/        # reads tables/columns, samples example values
+├── index/         # vector index, BM25 index, foreign-key graph
+├── linking/       # hybrid search, RRF, value matching, join tables
+├── generation/    # LLM clients, prompts, example questions
+├── validation/    # SQL checks (syntax, tables/columns, EXPLAIN)
+├── correction/    # retry loop with error feedback
+├── execution/     # read-only SQL execution
+├── memory/        # follow-up rewriting, chat history
+├── evaluation/    # benchmarks and metrics
+├── api/           # FastAPI server
+└── cli.py         # command-line interface
 ```
 
-### Development
+## Evaluation
+
+SQLSage measures itself on real benchmarks: Spider, BIRD (download them yourself; see
+[Datasets](#datasets)) or your own question list.
+
+**Metrics:**
+
+- **Execution accuracy:** run the generated SQL and the correct SQL; do they return the same rows?
+- **Valid SQL rate:** how often the final SQL runs without errors.
+- **Rescue rate:** how often self-correction fixes a query that failed at first.
+- **Schema linking recall / precision:** did the right tables reach the LLM, and how many
+  unneeded ones came along?
+- **Latency** for each pipeline step.
+
+```bash
+# Compare search strategies: no LLM needed, takes seconds
+sqlsage eval --dataset custom --path examples/chinook_eval.yaml --linking-only --ablation all
+
+# Full end-to-end test on 22 Chinook questions (needs Ollama)
+sqlsage eval --dataset custom --path examples/chinook_eval.yaml
+
+# Spider benchmark, 200 random questions, all variants
+sqlsage eval --dataset spider --path data/spider --limit 200 --seed 0 --ablation all
+```
+
+`--ablation all` runs each variant with one feature switched off (no hybrid search, no
+self-correction, no examples ...) to show what each part contributes. Reports are saved as JSON
+and Markdown in `eval_results/`.
+
+### Results: schema linking on Chinook
+
+22 questions, 11-table database, `bge-small-en-v1.5` embeddings:
+
+| Search strategy | Recall | All needed tables found | Precision | Tables sent | Tokens sent |
+|---|---:|---:|---:|---:|---:|
+| **Hybrid (default)** | **96.6%** | **90.9%** | 32.4% | 5.6 | 580 |
+| Vector only | 95.5% | 86.4% | 32.3% | 5.6 | 546 |
+| Keyword (BM25) only | 95.5% | 90.9% | 45.1% | 4.4 | 511 |
+| Whole schema | 100% | 100% | 16.9% | 11 | 1080 |
+
+Hybrid search finds nearly every needed table while sending about half the schema. Precision
+is lower by design: a missing table makes the right answer impossible, while an extra one only
+costs a few tokens, so SQLSage leans towards recall. With only 22 questions, one question changes
+a score by about 4.5 points, so treat these numbers as a rough check. End-to-end accuracy with a
+local LLM is still to be measured.
+
+### Datasets
+
+- **Spider:** https://yale-lily.github.io/spider (extract it, then `--path` = the folder with `dev.json`)
+- **BIRD:** https://bird-bench.github.io (`--path` = the folder with `dev.json`)
+- **Your own:** a YAML list of questions and correct SQL; see [examples/chinook_eval.yaml](examples/chinook_eval.yaml)
+
+## Limitations
+
+- Accuracy depends on the local model; a 7B model handles everyday questions but struggles with
+  very complex ones.
+- Self-correction fixes SQL that *fails*; it can't catch SQL that runs but answers a different question.
+- SQLite and PostgreSQL only.
+- PostgreSQL and Docker haven't been tested end to end yet (only with simulated components).
+- The API has no login; keep it on your own machine.
+
+## Future improvements
+
+- [ ] Generate several SQL candidates and pick the answer most of them agree on
+- [ ] A reranker model on top of hybrid search
+- [ ] Value matching for columns with many distinct values
+- [ ] Save chat sessions across restarts
+- [ ] More databases (DuckDB, MySQL)
+- [ ] Streaming answers and a web UI
+
+## Development
 
 ```bash
 pip install -e ".[all,dev]"
-pytest                     # ~530 tests; Ollama is mocked, Postgres-specific code uses fakes
+pytest                         # ~530 tests, no Ollama or PostgreSQL needed
 ruff check . && ruff format --check .
-SQLSAGE_TEST_PG_URL=postgresql://user:pass@localhost/db pytest -m postgres   # real Postgres
 ```
 
----
-
-## Known limitations
-
-- **Accuracy is bounded by the local model.** A 7B coder model handles typical analytics
-  questions but struggles with deeply nested logic, ambiguous questions and domain
-  conventions it cannot see in the schema. Self-correction fixes *invalid* SQL; it cannot
-  detect SQL that runs but answers a different question.
-- **EX is not the Spider test-suite metric.** Queries are compared on the original database
-  only, not on perturbed copies, so a query that is right by coincidence counts as correct.
-- **Value matching covers low-cardinality columns only** (≤ 200 distinct values by
-  default). It also ignores values made only of stopwords (the band "The Who") and values
-  shorter than 3 characters.
-- **Token counts are estimates** (characters / 3.5); no tokenizer is assumed for an arbitrary
-  local model.
-- **Databases:** SQLite and PostgreSQL only. MySQL, SQL Server and others are rejected rather
-  than run without verified read-only guarantees.
-- **PostgreSQL and Docker are not yet verified end to end.** The Postgres-specific code
-  (read-only session setup, timeout mapping, URL handling) is unit-tested with fakes, and a
-  real-server integration test runs when `SQLSAGE_TEST_PG_URL` is set. The Docker images have
-  not yet been built and run.
-- **Conversation memory is in-process.** API sessions are lost on restart and are not shared
-  between workers.
-- **The API has no authentication.** Run it on localhost or behind an authenticating proxy,
-  and set `server.allow_request_db_url: false` if others can reach it.
-
-## Future work
-
-- Candidate generation with self-consistency: sample several queries and vote by execution
-  result.
-- Column-level linking metrics, plus a learned reranker on top of RRF.
-- Value matching for high-cardinality columns via a trigram or LSH index of distinct values.
-- Persistent session storage (SQLite or Redis) for multi-worker API deployments.
-- More dialects (DuckDB, MySQL) once their read-only guarantees are verified, then running
-  the Spider test-suite evaluation.
-- Streaming responses (show the SQL while the query runs) and query-result caching.
-- Learned few-shot banks: store successful question/SQL pairs per database (with user
-  confirmation) and retrieve them as examples.
-
----
-
 Note: Content is mine, reformatted in some parts using claude sonnet 4.6, unless mentioned otherwise.
+
+## License
+
+MIT (see [LICENSE](LICENSE)).

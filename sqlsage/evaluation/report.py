@@ -43,6 +43,7 @@ def compute_metrics(
     recalls = [r.linking_recall for r in records]
     metrics["linking_recall"] = round(mean(recalls), 4)
     metrics["linking_coverage"] = _rate([r == 1.0 for r in recalls])
+    metrics["linking_precision"] = round(mean(r.linking_precision for r in records), 4)
     metrics["avg_linked_tables"] = round(mean(len(r.linked_tables) for r in records), 2)
     metrics["avg_schema_tokens"] = round(mean(r.schema_tokens for r in records), 1)
 
@@ -117,12 +118,15 @@ class EvalReport(BaseModel):
     def markdown_summary(self) -> str:
         """The headline comparison table (also printed by the CLI)."""
         if self.mode == "linking":
-            columns = ["recall", "coverage", "avg tables", "avg tokens", "link p50 ms"]
+            columns = [
+                "recall", "coverage", "precision", "avg tables", "avg tokens", "link p50 ms",
+            ]  # fmt: skip
 
             def cells(m: dict[str, Any]) -> list[str]:
                 return [
                     _pct(m.get("linking_recall")),
                     _pct(m.get("linking_coverage")),
+                    _pct(m.get("linking_precision")),
                     str(m.get("avg_linked_tables", "")),
                     str(m.get("avg_schema_tokens", "")),
                     _lat(m, "link", "p50"),
@@ -224,7 +228,8 @@ METRIC_NOTES = [
     "- **rescue**: among questions whose first attempt failed, the share that ended with "
     "valid SQL.",
     "- **linking recall**: share of gold-SQL tables present in the linked schema (before "
-    "widening); **coverage**: share of questions with recall 1.0.",
+    "widening); **coverage**: share of questions with recall 1.0; **precision**: share of "
+    "linked tables the gold SQL uses.",
     "- **avg tokens**: estimated prompt tokens of the schema subset.",
 ]
 

@@ -49,6 +49,7 @@ from sqlsage.core.logging import get_logger
 from sqlsage.core.types import ChatMessage, QueryResult, SchemaInfo
 from sqlsage.evaluation.datasets import EvalExample
 from sqlsage.evaluation.metrics import (
+    linking_precision,
     linking_recall,
     query_is_ordered,
     referenced_tables,
@@ -94,6 +95,7 @@ class ExampleRecord(BaseModel):
     linked_tables: list[str] = Field(default_factory=list)
     widened_tables: list[str] = Field(default_factory=list)
     linking_recall: float = 0.0
+    linking_precision: float = 0.0
     schema_tokens: int = 0
     latency_ms: dict[str, float] = Field(default_factory=dict)
     error: str | None = None
@@ -202,6 +204,7 @@ class Evaluator:
         record.linked_tables = result.schema_tables
         record.widened_tables = result.widened_tables
         record.linking_recall = linking_recall(record.gold_tables, result.schema_tables)
+        record.linking_precision = linking_precision(record.gold_tables, result.schema_tables)
         record.schema_tokens = result.schema_tokens
         record.latency_ms = result.stage_latency_ms
 
@@ -259,6 +262,7 @@ class Evaluator:
                         gold_tables=gold_tables,
                         linked_tables=subset.table_names,
                         linking_recall=linking_recall(gold_tables, subset.table_names),
+                        linking_precision=linking_precision(gold_tables, subset.table_names),
                         schema_tokens=subset.token_estimate,
                         latency_ms={"link": ms, "total": ms},
                     )
